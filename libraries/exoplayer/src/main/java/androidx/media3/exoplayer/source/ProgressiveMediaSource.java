@@ -39,6 +39,7 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.ExtractorsFactory;
+import androidx.media3.extractor.ExtractorsFactoryWithInfo;
 
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 
@@ -105,9 +106,8 @@ public final class ProgressiveMediaSource extends BaseMediaSource
      */
     public Factory(DataSource.Factory dataSourceFactory, ExtractorsFactory extractorsFactory) {
       this(dataSourceFactory, (playerId, info) -> {
-          if (extractorsFactory instanceof DefaultExtractorsFactory) {
-              ((DefaultExtractorsFactory) extractorsFactory).setPsExtractorInfo(info);
-              ((DefaultExtractorsFactory) extractorsFactory).setTsExtractorInfo(info);
+          if (extractorsFactory instanceof ExtractorsFactoryWithInfo) {
+              ((ExtractorsFactoryWithInfo) extractorsFactory).setExtractorInfo(info);
           }
           return new BundledExtractorsAdapter(extractorsFactory);
       });

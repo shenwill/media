@@ -106,7 +106,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * </ul>
  */
 @UnstableApi
-public final class DefaultExtractorsFactory implements ExtractorsFactory {
+public final class DefaultExtractorsFactory implements ExtractorsFactory, ExtractorsFactoryWithInfo {
 
   // Extractors order is optimized according to
   // https://docs.google.com/document/d/1w2mKaWMxfz2Ei8-LdxqbPs1VLe_oudB-eryXXw9OvQQ.
@@ -324,29 +324,10 @@ public final class DefaultExtractorsFactory implements ExtractorsFactory {
     return this;
   }
 
-  /**
-   * Sets flags for {@link DefaultTsPayloadReaderFactory}s used by {@link TsExtractor} instances
-   * created by the factory.
-   *
-   * @see TsExtractor#TsExtractor(int)
-   * @param flags The flags to use.
-   * @return The factory, for convenience.
-   */
-  @CanIgnoreReturnValue
-  public synchronized DefaultExtractorsFactory setTsExtractorFlags(
-      @DefaultTsPayloadReaderFactory.Flags int flags) {
-    tsFlags = flags;
-    return this;
-  }
-
-  public synchronized DefaultExtractorsFactory setPsExtractorInfo(Bundle info) {
+  @Override
+  public synchronized void setExtractorInfo(Bundle info) {
     psExtractorInfo = info;
-    return this;
-  }
-
-  public synchronized DefaultExtractorsFactory setTsExtractorInfo(Bundle info) {
     tsExtractorInfo = info;
-    return this;
   }
 
   public synchronized DefaultExtractorsFactory setWavExtractorFlags(
