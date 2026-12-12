@@ -40,6 +40,7 @@ import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.TimestampAdjuster;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
+import androidx.media3.extractor.DvRpuConverter;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.ExtractorInput;
 import androidx.media3.extractor.ExtractorOutput;
@@ -172,12 +173,14 @@ public final class TsExtractor implements Extractor {
   public static final int TS_SYNC_BYTE = 0x47; // First byte of each TS packet.
 
   private static final int TS_PAT_PID = 0;
+  private static final int BLU_RAY_DV_EL_RPU_PID = 0x1015;
   private static final int MAX_PID_PLUS_ONE = 0x2000;
 
   private static final long AC3_FORMAT_IDENTIFIER = 0x41432d33;
   private static final long E_AC3_FORMAT_IDENTIFIER = 0x45414333;
   private static final long AC4_FORMAT_IDENTIFIER = 0x41432d34;
   private static final long HEVC_FORMAT_IDENTIFIER = 0x48455643;
+  private static final long DOVI_FORMAT_IDENTIFIER = 0x444F5649;
   private static final long VC_1_FORMAT_IDENTIFIER = 0x56432d31;
 
   private static final int BUFFER_SIZE = TS_PACKET_SIZE * 50 * 4;
@@ -213,6 +216,7 @@ public final class TsExtractor implements Extractor {
   private boolean hasOutputSeekMap;
   private boolean pendingSeekToStart;
   @Nullable private TsPayloadReader id3Reader;
+  @Nullable private H265Reader primaryH265Reader;
   private int bytesSinceLastSync;
   private int pcrPid;
 
@@ -515,6 +519,12 @@ public final class TsExtractor implements Extractor {
     }
 
     if (!fillBufferWithAtLeastOnePacket(input)) {
+      for (int i = 0; i < tsPayloadReaders.size(); i++) {
+        TsPayloadReader payloadReader = tsPayloadReaders.valueAt(i);
+        if (payloadReader instanceof DvRpuPayloadReader) {
+          ((DvRpuPayloadReader) payloadReader).flush();
+        }
+      }
       // Send a synthesized empty pusi to allow for packetFinished to be triggered on the last unit.
       for (int i = 0; i < tsPayloadReaders.size(); i++) {
         TsPayloadReader payloadReader = tsPayloadReaders.valueAt(i);
@@ -553,7 +563,19 @@ public final class TsExtractor implements Extractor {
     if (payloadExists) {
       payloadReader = tsPayloadReaders.get(pid);
       if (payloadReader == null) {
-        payloadReader = new SectionReader(new PmtReader(pid));
+        if (mode != MODE_HLS && primaryH265Reader != null && pid == BLU_RAY_DV_EL_RPU_PID) {
+          boolean convertToP8 = DvRpuConverter.shouldConvertP7ToP8();
+          primaryH265Reader.setDolbyVision(/* isDolbyVision= */ true, convertToP8);
+          DvRpuPayloadReader rpuReader = new DvRpuPayloadReader(primaryH265Reader, convertToP8);
+          rpuReader.init(
+              timestampAdjusters.get(0),
+              output,
+              new TrackIdGenerator(1, pid, MAX_PID_PLUS_ONE));
+          trackPids.put(pid, true);
+          payloadReader = rpuReader;
+        } else {
+          payloadReader = new SectionReader(new PmtReader(pid));
+        }
         tsPayloadReaders.put(pid, payloadReader);
       }
     } else {
@@ -718,16 +740,20 @@ public final class TsExtractor implements Extractor {
     }
     tsPayloadReaders.put(TS_PAT_PID, new SectionReader(new PatReader()));
     id3Reader = null;
+    primaryH265Reader = null;
   }
 
-  private void parseBundleInfo(Bundle bundle, byte[][] initDataBytes, SparseArray<String> pidLangs) {
+  private void parseBundleInfo(
+      Bundle bundle, byte[][] initDataBytes, SparseArray<String> pidLangs) {
     if (bundle == null) {
       return;
     }
     Parcelable[] clipMediaUris = bundle.getParcelableArray("clipMediaUris");
     Serializable s = bundle.getSerializable("clipTimeMaps");
-    if (tsUri != null && s instanceof ArrayList
-        && clipMediaUris != null && clipMediaUris.length > 0) {
+    if (tsUri != null
+        && s instanceof ArrayList
+        && clipMediaUris != null
+        && clipMediaUris.length > 0) {
       for (int i = 0; i < clipMediaUris.length; i++) {
         if (Objects.equals(tsUri, clipMediaUris[i])) {
           clipTimeMapBytes = ((ArrayList<byte[]>) s).get(i);
@@ -924,6 +950,10 @@ public final class TsExtractor implements Extractor {
 
       trackIdToReaderScratch.clear();
       trackIdToPidScratch.clear();
+
+      int primaryHevcTrackId = -1;
+      int dvElRpuPid = -1;
+
       int remainingEntriesLength = sectionData.bytesLeft();
       while (remainingEntriesLength > 0) {
         sectionData.readBytes(pmtScratch, 5);
@@ -943,6 +973,18 @@ public final class TsExtractor implements Extractor {
           continue;
         }
 
+        if (mode != MODE_HLS
+            && (streamType == TS_STREAM_TYPE_H265 || elementaryPid == BLU_RAY_DV_EL_RPU_PID)) {
+          if (primaryHevcTrackId == -1 && elementaryPid != BLU_RAY_DV_EL_RPU_PID) {
+            primaryHevcTrackId = trackId;
+          } else if (dvElRpuPid == -1) {
+            dvElRpuPid = elementaryPid;
+            trackIds.put(trackId, true);
+            trackPids.put(elementaryPid, true);
+            continue;
+          }
+        }
+
         @Nullable
         TsPayloadReader reader =
             mode == MODE_HLS && streamType == TS_STREAM_TYPE_ID3
@@ -959,6 +1001,7 @@ public final class TsExtractor implements Extractor {
         }
       }
 
+      @Nullable H265Reader localPrimaryH265Reader = null;
       int trackIdCount = trackIdToPidScratch.size();
       for (int i = 0; i < trackIdCount; i++) {
         int trackId = trackIdToPidScratch.keyAt(i);
@@ -974,7 +1017,26 @@ public final class TsExtractor implements Extractor {
                 new TrackIdGenerator(programNumber, trackId, MAX_PID_PLUS_ONE));
           }
           tsPayloadReaders.put(trackPid, reader);
+
+          if (trackId == primaryHevcTrackId && reader instanceof PesReader) {
+            ElementaryStreamReader esReader = ((PesReader) reader).getElementaryStreamReader();
+            if (esReader instanceof H265Reader) {
+              localPrimaryH265Reader = (H265Reader) esReader;
+              primaryH265Reader = localPrimaryH265Reader;
+            }
+          }
         }
+      }
+
+      if (localPrimaryH265Reader != null && dvElRpuPid != -1) {
+        boolean convertToP8 = DvRpuConverter.shouldConvertP7ToP8();
+        localPrimaryH265Reader.setDolbyVision(/* isDolbyVision= */ true, convertToP8);
+        DvRpuPayloadReader rpuReader = new DvRpuPayloadReader(localPrimaryH265Reader, convertToP8);
+        rpuReader.init(
+            timestampAdjuster,
+            output,
+            new TrackIdGenerator(programNumber, dvElRpuPid, MAX_PID_PLUS_ONE));
+        tsPayloadReaders.put(dvElRpuPid, rpuReader);
       }
 
       if (mode == MODE_HLS) {
@@ -1024,7 +1086,8 @@ public final class TsExtractor implements Extractor {
             streamType = TS_STREAM_TYPE_E_AC3;
           } else if (formatIdentifier == AC4_FORMAT_IDENTIFIER) {
             streamType = TS_STREAM_TYPE_AC4;
-          } else if (formatIdentifier == HEVC_FORMAT_IDENTIFIER) {
+          } else if (formatIdentifier == HEVC_FORMAT_IDENTIFIER
+              || formatIdentifier == DOVI_FORMAT_IDENTIFIER) {
             streamType = TS_STREAM_TYPE_H265;
           } else if (formatIdentifier == VC_1_FORMAT_IDENTIFIER) {
             streamType = TS_STREAM_TYPE_VC1;

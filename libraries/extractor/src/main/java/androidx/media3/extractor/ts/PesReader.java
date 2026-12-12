@@ -165,6 +165,10 @@ public final class PesReader implements TsPayloadReader {
     }
   }
 
+  public ElementaryStreamReader getElementaryStreamReader() {
+    return reader;
+  }
+
   /**
    * Determines if the parser can consume a synthesized empty pusi.
    *
