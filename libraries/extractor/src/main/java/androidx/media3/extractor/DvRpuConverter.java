@@ -4,6 +4,7 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaCodecList;
+import androidx.annotation.Nullable;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Log;
 import androidx.media3.common.util.UnstableApi;
@@ -71,15 +72,17 @@ public final class DvRpuConverter {
     return supportsP8;
   }
 
+  @Nullable
   public static byte[] convertP7RpuToP81AndDetectEl(
       byte[] annexBRpuNal, boolean convertToProfile8, int[] outElType) {
     if (!NATIVE_LOADED || annexBRpuNal == null || annexBRpuNal.length <= 6) {
-      return annexBRpuNal;
+      return null;
     }
     byte[] converted =
         nativeConvertP7ToP81AndDetectEl(annexBRpuNal, convertToProfile8, outElType);
     if (converted == null) {
-      return annexBRpuNal;
+      Log.w(TAG, "Failed to convert/detect P7 RPU; dropping corrupt RPU NAL");
+      return null;
     }
     return converted;
   }
@@ -91,13 +94,15 @@ public final class DvRpuConverter {
     return nativeDetectP7ElType(annexBRpuNal);
   }
 
+  @Nullable
   public static byte[] convertP7RpuToP81(byte[] annexBRpuNal) {
     if (!NATIVE_LOADED || annexBRpuNal == null || annexBRpuNal.length <= 6) {
-      return annexBRpuNal;
+      return null;
     }
     byte[] converted = nativeConvertP7ToP81(annexBRpuNal);
     if (converted == null) {
-      return annexBRpuNal;
+      Log.w(TAG, "Failed to convert P7 RPU to P8.1; dropping corrupt RPU NAL");
+      return null;
     }
     return converted;
   }

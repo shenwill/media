@@ -28,6 +28,7 @@ import androidx.media3.common.Metadata;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Assertions;
 import androidx.media3.common.util.CodecSpecificDataUtil;
+import androidx.media3.common.util.Log;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
@@ -49,8 +50,8 @@ import org.checkerframework.checker.nullness.qual.RequiresNonNull;
 public final class H265Reader implements ElementaryStreamReader {
 
   private static final String TAG = "H265Reader";
-  private static final int MAX_PENDING_RPUS = 32;
-  private static final int MAX_PENDING_BL_FRAMES = 6;
+  private static final int MAX_PENDING_RPUS = 128;
+  private static final int MAX_PENDING_BL_FRAMES = 48;
 
   // nal_unit_type values from H.265/HEVC (2014) Table 7-1.
   private static final int RASL_R = 9;
@@ -141,15 +142,10 @@ public final class H265Reader implements ElementaryStreamReader {
       this.dvElType = DV_EL_MEL;
     }
 
-    if (!hasOutputFormat
-        && output != null
-        && vps.isCompleted()
-        && sps.isCompleted()
-        && pps.isCompleted()) {
-      output.format(
-          parseMediaFormat(formatId, vps, sps, pps, isDolbyVision, convertDvToProfile8, dvElType));
-      hasOutputFormat = true;
+    if (rpuNalWithStartCode == null || rpuNalWithStartCode.length <= 6) {
+      return;
     }
+
     if (pendingRpus.size() >= MAX_PENDING_RPUS) {
       pendingRpus.removeAt(0);
     }
@@ -536,13 +532,45 @@ public final class H265Reader implements ElementaryStreamReader {
       output.sampleMetadata(sampleTimeUs, flags, size, offset, null);
     }
 
+    @Nullable
+    private byte[] findAndRemoveClosestRpu(long targetPtsUs) {
+      byte[] exact = pendingRpus.get(targetPtsUs);
+      if (exact != null) {
+        pendingRpus.remove(targetPtsUs);
+        return exact;
+      }
+      int bestIdx = -1;
+      long bestDiff = Long.MAX_VALUE;
+      for (int i = 0; i < pendingRpus.size(); i++) {
+        long diff = Math.abs(pendingRpus.keyAt(i) - targetPtsUs);
+        if (diff <= 10L && diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        byte[] matched = pendingRpus.valueAt(bestIdx);
+        pendingRpus.removeAt(bestIdx);
+        return matched;
+      }
+      return null;
+    }
+
+    private void pruneStaleRpus(long emittedPtsUs) {
+      for (int i = pendingRpus.size() - 1; i >= 0; i--) {
+        if (pendingRpus.keyAt(i) < emittedPtsUs - 2_000_000L) {
+          pendingRpus.removeAt(i);
+        }
+      }
+    }
+
     public void drainReadyPendingBlFrames(boolean forceFlushAll) {
       if (!hasOutputFormat) {
         return;
       }
       while (!pendingBlFrames.isEmpty()) {
         PendingBlFrame front = pendingBlFrames.peekFirst();
-        byte[] rpu = pendingRpus.get(front.ptsUs);
+        byte[] rpu = findAndRemoveClosestRpu(front.ptsUs);
         boolean isSamePtsContinuation = (front.ptsUs == lastEmittedPtsUs);
         if (rpu == null
             && !isSamePtsContinuation
@@ -552,12 +580,30 @@ public final class H265Reader implements ElementaryStreamReader {
         }
         pendingBlFrames.removeFirst();
 
+        if (rpu == null && !isSamePtsContinuation) {
+          long minPendingRpu = pendingRpus.size() > 0 ? pendingRpus.keyAt(0) : -1L;
+          long maxPendingRpu =
+              pendingRpus.size() > 0 ? pendingRpus.keyAt(pendingRpus.size() - 1) : -1L;
+          Log.w(
+              TAG,
+              "Missing RPU for BL frame ptsUs="
+                  + front.ptsUs
+                  + ", pendingBl="
+                  + pendingBlFrames.size()
+                  + ", pendingRpus="
+                  + pendingRpus.size()
+                  + " ["
+                  + minPendingRpu
+                  + ".."
+                  + maxPendingRpu
+                  + "]");
+        }
+
         scratchArray.reset(front.blData);
         output.sampleData(scratchArray, front.blData.length);
 
         int finalSize = front.blData.length;
         if (rpu != null) {
-          pendingRpus.remove(front.ptsUs);
           scratchArray.reset(rpu);
           output.sampleData(scratchArray, rpu.length);
           finalSize += rpu.length;
@@ -565,6 +611,7 @@ public final class H265Reader implements ElementaryStreamReader {
 
         output.sampleMetadata(front.ptsUs, front.flags, finalSize, /* offset= */ 0, null);
         lastEmittedPtsUs = front.ptsUs;
+        pruneStaleRpus(front.ptsUs);
       }
     }
 
