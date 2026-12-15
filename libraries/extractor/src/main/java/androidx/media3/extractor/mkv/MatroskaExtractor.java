@@ -44,6 +44,9 @@ import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.container.NalUnitUtil;
+import androidx.media3.common.Metadata;
+import androidx.media3.extractor.DolbyVisionElTypeEntry;
+import androidx.media3.extractor.DvRpuConverter;
 import androidx.media3.extractor.AacUtil;
 import androidx.media3.extractor.AvcConfig;
 import androidx.media3.extractor.ChunkIndex;
@@ -607,6 +610,117 @@ public class MatroskaExtractor implements Extractor {
   @Override
   public final void release() {
     // Do nothing
+  }
+
+  private static final int HEVC_NAL_UNSPEC62 = 62;
+
+  private static @DolbyVisionElTypeEntry.DvElType int detectRpuElTypeFromSampleBytes(
+      byte[] data, int offset, int length, int nalUnitLengthFieldLength) {
+    if (data == null || length <= 0 || offset < 0 || offset + length > data.length) {
+      return DolbyVisionElTypeEntry.DV_EL_UNKNOWN;
+    }
+
+    // 1. Length-prefixed NAL stream (Matroska V_MPEGH/ISO/HEVC uses 1..4 byte big-endian lengths).
+    if (nalUnitLengthFieldLength >= 1 && nalUnitLengthFieldLength <= 4) {
+      int pos = offset;
+      int end = offset + length;
+      boolean looksLengthPrefixed = true;
+      while (pos + nalUnitLengthFieldLength <= end) {
+        int nalLen = 0;
+        for (int i = 0; i < nalUnitLengthFieldLength; i++) {
+          nalLen = (nalLen << 8) | (data[pos + i] & 0xFF);
+        }
+        pos += nalUnitLengthFieldLength;
+        if (nalLen <= 0 || pos + nalLen > end) {
+          looksLengthPrefixed = false;
+          break;
+        }
+        int nalUnitType = (data[pos] >> 1) & 0x3F;
+        if (nalUnitType == HEVC_NAL_UNSPEC62 && nalLen >= 2) {
+          byte[] nalCopy = Arrays.copyOfRange(data, pos, pos + nalLen);
+          return DvRpuConverter.detectP7ElType(nalCopy);
+        }
+        pos += nalLen;
+      }
+      if (looksLengthPrefixed && pos == end) {
+        return DolbyVisionElTypeEntry.DV_EL_UNKNOWN;
+      }
+    }
+
+    // 2. Fallback Annex-B start-code scan (00 00 01 or 00 00 00 01).
+    int end = offset + length;
+    int i = offset;
+    while (i + 4 < end) {
+      if (data[i] == 0x00 && data[i + 1] == 0x00) {
+        int startCodeLen = 0;
+        if (data[i + 2] == 0x01) {
+          startCodeLen = 3;
+        } else if (data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+          startCodeLen = 4;
+        }
+        if (startCodeLen > 0 && i + startCodeLen + 1 < end) {
+          int nalStart = i + startCodeLen;
+          int nalUnitType = (data[nalStart] >> 1) & 0x3F;
+          if (nalUnitType == HEVC_NAL_UNSPEC62) {
+            int nextStart = findAnnexBStartCode(data, nalStart + 1, end);
+            byte[] nalCopy = Arrays.copyOfRange(data, nalStart, nextStart);
+            return DvRpuConverter.detectP7ElType(nalCopy);
+          }
+          i = nalStart;
+          continue;
+        }
+      }
+      i++;
+    }
+    return DolbyVisionElTypeEntry.DV_EL_UNKNOWN;
+  }
+
+  private static int findAnnexBStartCode(byte[] data, int start, int limit) {
+    for (int i = start; i + 2 < limit; i++) {
+      if (data[i] == 0x00
+          && data[i + 1] == 0x00
+          && (data[i + 2] == 0x01
+              || (i + 3 < limit && data[i + 2] == 0x00 && data[i + 3] == 0x01))) {
+        return i;
+      }
+    }
+    return limit;
+  }
+
+  private static Format applyDolbyVisionElMetadata(Format baseFormat, Track track) {
+    if (!track.isDolbyVisionProfile7 || track.dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN) {
+      return baseFormat;
+    }
+    String elLabel = track.dvElType == DolbyVisionElTypeEntry.DV_EL_FEL ? "FEL" : "MEL";
+    Metadata existingMetadata = baseFormat.metadata;
+    Metadata updatedMetadata =
+        existingMetadata == null
+            ? new Metadata(new DolbyVisionElTypeEntry(track.dvElType))
+            : existingMetadata.copyWithAppendedEntriesFrom(
+                new Metadata(new DolbyVisionElTypeEntry(track.dvElType)));
+    return baseFormat
+        .buildUpon()
+        .setLabel(elLabel)
+        .setMetadata(updatedMetadata)
+        .build();
+  }
+
+  private void maybeInspectDvProfile7ElType(
+      Track track, byte[] data, int offset, int length, int nalUnitLengthFieldLength) {
+    if (!track.isDolbyVisionProfile7 || track.dvElType != DolbyVisionElTypeEntry.DV_EL_UNKNOWN) {
+      return;
+    }
+    @DolbyVisionElTypeEntry.DvElType
+    int detected =
+        detectRpuElTypeFromSampleBytes(data, offset, length, nalUnitLengthFieldLength);
+    if (detected != DolbyVisionElTypeEntry.DV_EL_UNKNOWN) {
+      track.dvElType = detected;
+      if (track.output != null && track.format != null) {
+        track.format = applyDolbyVisionElMetadata(track.format, track);
+        track.pendingInitialFormat = false;
+        track.output.format(track.format);
+      }
+    }
   }
 
   @Override
@@ -1645,6 +1759,20 @@ public class MatroskaExtractor implements Extractor {
   protected void handleBlockAdditionalData(
       Track track, int blockAdditionalId, ExtractorInput input, int contentSize)
       throws IOException {
+    if (track != null
+        && track.isDolbyVisionProfile7
+        && track.dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN
+        && contentSize > 0
+        && contentSize <= 8 * 1024 * 1024) {
+      byte[] addSnapshot = new byte[contentSize];
+      try {
+        input.peekFully(addSnapshot, 0, contentSize);
+        maybeInspectDvProfile7ElType(
+            track, addSnapshot, 0, contentSize, track.nalUnitLengthFieldLength);
+      } catch (IOException ignored) {
+        // Ignore if peek buffer cannot hold the full additional block.
+      }
+    }
     if (blockAdditionalId == BLOCK_ADDITIONAL_ID_VP9_ITU_T_35
         && CODEC_ID_VP9.equals(track.codecId)) {
       supplementalData.reset(contentSize);
@@ -1887,6 +2015,16 @@ public class MatroskaExtractor implements Extractor {
     size += sampleStrippedBytes.limit();
 
     if (CODEC_ID_H264.equals(track.codecId) || CODEC_ID_H265.equals(track.codecId)) {
+      if (track.isDolbyVisionProfile7
+          && track.dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN
+          && sampleStrippedBytes.bytesLeft() > 0) {
+        maybeInspectDvProfile7ElType(
+            track,
+            sampleStrippedBytes.getData(),
+            sampleStrippedBytes.getPosition(),
+            sampleStrippedBytes.bytesLeft(),
+            track.nalUnitLengthFieldLength);
+      }
       // TODO: Deduplicate with Mp4Extractor.
 
       // Zero the top three bytes of the array that we'll use to decode nal unit lengths, in case
@@ -1897,6 +2035,27 @@ public class MatroskaExtractor implements Extractor {
       nalLengthData[2] = 0;
       int nalUnitLengthFieldLength = track.nalUnitLengthFieldLength;
       int nalUnitLengthFieldLengthDiff = 4 - track.nalUnitLengthFieldLength;
+      if (track.isDolbyVisionProfile7
+          && track.dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN
+          && CODEC_ID_H265.equals(track.codecId)) {
+        int remainingToRead = size - sampleBytesRead;
+        if (remainingToRead > 0 && remainingToRead <= 4 * 1024 * 1024) {
+          byte[] sampleSnapshot = new byte[remainingToRead];
+          try {
+            input.peekFully(sampleSnapshot, 0, remainingToRead);
+            maybeInspectDvProfile7ElType(
+                track, sampleSnapshot, 0, remainingToRead, nalUnitLengthFieldLength);
+          } catch (IOException ignored) {
+            // If peek isn't possible across a short peek buffer, fall back to subsequent frames.
+          }
+        }
+      }
+
+      if (track.pendingInitialFormat && track.output != null && track.format != null) {
+        track.pendingInitialFormat = false;
+        track.output.format(track.format);
+      }
+
       // NAL units are length delimited, but the decoder requires start code delimited units.
       // Loop until we've written the sample to the track output, replacing length delimiters with
       // start codes as we encounter them.
@@ -2484,6 +2643,10 @@ public class MatroskaExtractor implements Extractor {
     public float maxMasteringLuminance = Format.NO_VALUE;
     public float minMasteringLuminance = Format.NO_VALUE;
     public byte @MonotonicNonNull [] dolbyVisionConfigBytes;
+    public boolean isDolbyVisionProfile7;
+    public @DolbyVisionElTypeEntry.DvElType int dvElType = DolbyVisionElTypeEntry.DV_EL_UNKNOWN;
+    @Nullable public Format format;
+    public boolean pendingInitialFormat;
 
     // Audio elements. Initially set to their default values.
     public int channelCount = 1;
@@ -2719,6 +2882,9 @@ public class MatroskaExtractor implements Extractor {
         if (dolbyVisionConfig != null) {
           codecs = dolbyVisionConfig.codecs;
           mimeType = MimeTypes.VIDEO_DOLBY_VISION;
+          isDolbyVisionProfile7 =
+              dolbyVisionConfig.profile == 7
+                  || (codecs != null && (codecs.startsWith("dvhe.07") || codecs.startsWith("dvh1.07")));
         }
       }
 
@@ -2815,14 +2981,24 @@ public class MatroskaExtractor implements Extractor {
               .setCodecs(codecs)
               .setDrmInitData(drmInitData)
               .build();
+      format = applyDolbyVisionElMetadata(format, this);
+      this.format = format;
 
       this.output = output.track(number, type);
-      this.output.format(format);
+      if (isDolbyVisionProfile7 && dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN) {
+        pendingInitialFormat = true;
+      } else {
+        this.output.format(format);
+      }
     }
 
     /** Forces any pending sample metadata to be flushed to the output. */
     @RequiresNonNull("output")
     public void outputPendingSampleMetadata() {
+      if (pendingInitialFormat && format != null) {
+        pendingInitialFormat = false;
+        output.format(format);
+      }
       if (trueHdSampleRechunker != null) {
         trueHdSampleRechunker.outputPendingSampleMetadata(output, cryptoData);
       }

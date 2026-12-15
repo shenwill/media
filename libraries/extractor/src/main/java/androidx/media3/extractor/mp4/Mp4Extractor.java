@@ -35,6 +35,8 @@ import androidx.media3.common.util.Assertions;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.container.NalUnitUtil;
+import androidx.media3.extractor.DolbyVisionElTypeEntry;
+import androidx.media3.extractor.DvRpuConverter;
 import androidx.media3.extractor.Ac3Util;
 import androidx.media3.extractor.Ac4Util;
 import androidx.media3.extractor.Extractor;
@@ -57,6 +59,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
@@ -148,6 +151,7 @@ public final class Mp4Extractor implements Extractor, SeekMap {
    * ahead before the source will be reloaded at a new position to read another track.
    */
   private static final long MAXIMUM_READ_AHEAD_BYTES_STREAM = 10 * 1024 * 1024;
+  private static final int HEVC_NAL_UNSPEC62 = 62;
 
   private final @Flags int flags;
 
@@ -584,7 +588,18 @@ public final class Mp4Extractor implements Extractor, SeekMap {
           slowMotionMetadataEntries.isEmpty() ? null : new Metadata(slowMotionMetadataEntries),
           udtaMetadata,
           mvhdMetadata);
-      mp4Track.trackOutput.format(formatBuilder.build());
+      Format initialFormat = formatBuilder.build();
+      mp4Track.format = initialFormat;
+      String codecs = initialFormat.codecs;
+      mp4Track.isDolbyVisionProfile7 =
+          MimeTypes.VIDEO_DOLBY_VISION.equals(initialFormat.sampleMimeType)
+              && codecs != null
+              && (codecs.startsWith("dvhe.07") || codecs.startsWith("dvh1.07"));
+      if (mp4Track.isDolbyVisionProfile7) {
+        mp4Track.pendingInitialFormat = true;
+      } else {
+        mp4Track.trackOutput.format(initialFormat);
+      }
 
       if (track.type == C.TRACK_TYPE_VIDEO && firstVideoTrackIndex == C.INDEX_UNSET) {
         firstVideoTrackIndex = tracks.size();
@@ -641,6 +656,9 @@ public final class Mp4Extractor implements Extractor, SeekMap {
       sampleSize -= Atom.HEADER_SIZE;
     }
     input.skipFully((int) skipAmount);
+    if (track.isDolbyVisionProfile7 && sampleBytesWritten == 0) {
+      maybeInspectAndEmitDvProfile7Format(track, input, sampleSize);
+    }
     if (track.track.nalUnitLengthFieldLength != 0) {
       // Zero the top three bytes of the array that we'll use to decode nal unit lengths, in case
       // they're only 1 or 2 bytes long.
@@ -962,6 +980,70 @@ public final class Mp4Extractor implements Extractor, SeekMap {
         || atom == Atom.TYPE_meta;
   }
 
+  private static void maybeInspectAndEmitDvProfile7Format(
+      Mp4Track mp4Track, ExtractorInput input, int sampleSize) {
+    if (!mp4Track.isDolbyVisionProfile7) {
+      return;
+    }
+    Format baseFormat =
+        mp4Track.format != null ? mp4Track.format : mp4Track.track.format;
+    if (mp4Track.dvElType == DolbyVisionElTypeEntry.DV_EL_UNKNOWN
+        && sampleSize > 0
+        && sampleSize <= 8 * 1024 * 1024) {
+      byte[] snapshot = new byte[sampleSize];
+      try {
+        input.peekFully(snapshot, 0, sampleSize);
+        int nalLenFieldBytes = mp4Track.track.nalUnitLengthFieldLength;
+        if (nalLenFieldBytes >= 1 && nalLenFieldBytes <= 4) {
+          int pos = 0;
+          while (pos + nalLenFieldBytes <= sampleSize) {
+            int nalLen = 0;
+            for (int i = 0; i < nalLenFieldBytes; i++) {
+              nalLen = (nalLen << 8) | (snapshot[pos + i] & 0xFF);
+            }
+            pos += nalLenFieldBytes;
+            if (nalLen <= 0 || pos + nalLen > sampleSize) {
+              break;
+            }
+            int nalUnitType = (snapshot[pos] >> 1) & 0x3F;
+            if (nalUnitType == HEVC_NAL_UNSPEC62 && nalLen >= 2) {
+              byte[] nalCopy = Arrays.copyOfRange(snapshot, pos, pos + nalLen);
+              @DolbyVisionElTypeEntry.DvElType
+              int detected = DvRpuConverter.detectP7ElType(nalCopy);
+              if (detected != DolbyVisionElTypeEntry.DV_EL_UNKNOWN) {
+                mp4Track.dvElType = detected;
+                String elLabel =
+                    detected == DolbyVisionElTypeEntry.DV_EL_FEL ? "FEL" : "MEL";
+                Metadata updatedMetadata =
+                    baseFormat.metadata == null
+                        ? new Metadata(new DolbyVisionElTypeEntry(detected))
+                        : baseFormat.metadata.copyWithAppendedEntriesFrom(
+                            new Metadata(new DolbyVisionElTypeEntry(detected)));
+                Format updatedFormat =
+                    baseFormat
+                        .buildUpon()
+                        .setLabel(elLabel)
+                        .setMetadata(updatedMetadata)
+                        .build();
+                mp4Track.format = updatedFormat;
+                mp4Track.pendingInitialFormat = false;
+                mp4Track.trackOutput.format(updatedFormat);
+                return;
+              }
+            }
+            pos += nalLen;
+          }
+        }
+      } catch (IOException ignored) {
+        // Fallback to subsequent frames if peek buffer cannot hold the full sample.
+      }
+    }
+    if (mp4Track.pendingInitialFormat) {
+      mp4Track.pendingInitialFormat = false;
+      mp4Track.trackOutput.format(baseFormat);
+    }
+  }
+
   private static final class Mp4Track {
 
     public final Track track;
@@ -970,6 +1052,10 @@ public final class Mp4Extractor implements Extractor, SeekMap {
     @Nullable public final TrueHdSampleRechunker trueHdSampleRechunker;
 
     public int sampleIndex;
+    public boolean isDolbyVisionProfile7;
+    public @DolbyVisionElTypeEntry.DvElType int dvElType = DolbyVisionElTypeEntry.DV_EL_UNKNOWN;
+    public boolean pendingInitialFormat;
+    @Nullable public Format format;
 
     public Mp4Track(Track track, TrackSampleTable sampleTable, TrackOutput trackOutput) {
       this.track = track;
