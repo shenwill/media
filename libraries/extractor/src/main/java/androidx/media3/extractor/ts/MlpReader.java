@@ -33,6 +33,7 @@ import androidx.media3.common.util.ParsableBitArray;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
+import androidx.media3.extractor.Ac3Util;
 import androidx.media3.extractor.ExtractorOutput;
 import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.TrueHdSampleRechunker;
@@ -46,9 +47,15 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
-/** Parses a continuous MLP stream and extracts individual samples.
- * It's only for TrueHD right now, but can support MLP later.
- * */
+/**
+ * Parses a continuous MLP / Dolby TrueHD stream (including DVD-Audio MLP {@code 0xBB} and Blu-ray
+ * TrueHD {@code 0xBA}) and extracts individual access units.
+ *
+ * <p>On Blu-ray discs, TrueHD PIDs interleave legacy AC-3 core frames (syncword {@code 0x0B77})
+ * with TrueHD access units on the same elementary stream. This reader parses AC-3 headers solely
+ * to skip those interleaved core frames and outputs clean, rechunked TrueHD/MLP access units with
+ * monotonic sample timestamps.
+ */
 @UnstableApi
 public final class MlpReader implements ElementaryStreamReader {
 
@@ -68,8 +75,10 @@ public final class MlpReader implements ElementaryStreamReader {
     /** Undefined stream type. */
     public static final int STREAM_TYPE_UNDEFINED = -1;
 
+    /** Dolby TrueHD stream type (Blu-ray / UHD Blu-ray). */
     public static final int STREAM_TYPE_TRUEHD = 0xBA;
 
+    /** Meridian Lossless Packing stream type (DVD-Audio). */
     public static final int STREAM_TYPE_MLP = 0xBB;
 
     @Nullable public final String mimeType;
@@ -77,8 +86,8 @@ public final class MlpReader implements ElementaryStreamReader {
     boolean sixteenChannels;
 
     /**
-     * The type of the stream if {@link #mimeType} is {@link MimeTypes#AUDIO_TRUEHD}, or {@link
-     * #STREAM_TYPE_UNDEFINED} otherwise.
+     * The type of the stream if {@link #mimeType} is {@link MimeTypes#AUDIO_TRUEHD} or {@link
+     * MimeTypes#AUDIO_MLP}, or {@link #STREAM_TYPE_UNDEFINED} otherwise.
      */
     public final @MajorSyncInfo.StreamType int streamType;
 
@@ -122,7 +131,7 @@ public final class MlpReader implements ElementaryStreamReader {
     }
   }
 
-  private final Ac3Reader ac3Reader;
+  // Groups access units into major-sync-aligned chunks expected by downstream decoders.
   private final TrueHdSampleRechunker trueHdSampleRechunker;
 
   /*
@@ -193,28 +202,37 @@ public final class MlpReader implements ElementaryStreamReader {
   private static final int SYNC_MAJOR = 0xF8726F;
   public static final int SYNC_WORD_AC3 = 0x0B77;
   public static final int SYNC_DWORD_TRUEHD = 0xF8726FBA;
+  public static final int SYNC_DWORD_MLP = 0xF8726FBB;
   // 32-bit word DWORD, is 4 bytes
   public static final int SYNC_DWORD_TRUEHD_LEN = 4;
+
+  // Minimum bytes required by Ac3Util.parseAc3SyncframeSize() to determine an AC-3 frame's length.
+  private static final int AC3_HEADER_SIZE = 7;
+
+  // Maximum possible size of a single MLP/TrueHD access unit: 12-bit word count (max 4095) * 2
+  // bytes.
+  private static final int MAX_TRUEHD_FRAME_SIZE = 8192;
 
   @Documented
   @Retention(RetentionPolicy.SOURCE)
   @Target(TYPE_USE)
   @IntDef({
-      STATE_FINDING_MAJOR_SYNC,
-      STATE_FINDING_ANY_SYNC,
+      STATE_FINDING_SYNC,
       STATE_READING_HEADER,
-      STATE_READING_SAMPLE
+      STATE_READING_TRUEHD_FRAME,
+      STATE_SKIPPING_AC3_FRAME
   })
-  private @interface State {
-  }
+  private @interface State {}
 
-  private static final int STATE_FINDING_MAJOR_SYNC = 0;
+  private static final int STATE_FINDING_SYNC = 0;
   private static final int STATE_READING_HEADER = 1;
-  private static final int STATE_READING_SAMPLE = 2;
-  private static final int STATE_FINDING_ANY_SYNC = 3;
+  private static final int STATE_READING_TRUEHD_FRAME = 2;
+  private static final int STATE_SKIPPING_AC3_FRAME = 3;
 
-  private final ParsableByteArray headerBytes;
-  private final ParsableByteArray scratchBytes;
+  // Accumulates bytes across PES packet boundaries for AC-3 headers or full MLP/TrueHD access
+  // units.
+  private final ParsableByteArray packetBuffer;
+  private final ParsableBitArray headerScratchBits;
   @Nullable
   private final String language;
 
@@ -223,45 +241,53 @@ public final class MlpReader implements ElementaryStreamReader {
 
   private @State int state;
   private int bytesRead;
+  private int targetFrameSize;
+  private int bytesToSkip;
 
   // for parsing the header.
   private @MonotonicNonNull Format format;
   @Nullable private MajorSyncInfo majorSyncInfo;
-  private int sampleSize;
   private int substreams;
+  private int sampleRate;
+  private int accessUnitSampleCount;
+  private boolean hasMajorSync;
 
   // for reading the samples.
-  private long timeUsFromPes;
-  private long timeUsAtFrameStarted;
-  private boolean firstSyncedFrame;
+  // Latest presentation timestamp received from the enclosing PES packet header.
+  private long pesTimeUs;
+  // Running presentation timestamp incremented by exact access unit sample duration.
+  private long currentTimeUs;
+  private boolean nextFrameIsKeyFrame;
 
   /**
-   * Constructs a new reader for TrueHD+AC3 elementary streams.
+   * Constructs a new reader for MLP / TrueHD (+ interleaved AC-3) elementary streams.
    *
    * @param language Track language.
    */
   public MlpReader(@Nullable String language) {
-    headerBytes = new ParsableByteArray(new byte[MAJOR_SYNC_SIZE_BASIC], 0);
-    scratchBytes = new ParsableByteArray(new byte[MLP_SYNC_SIZE + SYNC_DWORD_TRUEHD_LEN - 1], 0);
-    state = STATE_FINDING_MAJOR_SYNC;
-    timeUsAtFrameStarted = C.TIME_UNSET;
-    timeUsFromPes = C.TIME_UNSET;
     this.language = language;
-    ac3Reader = new Ac3Reader(language);
+    headerScratchBits = new ParsableBitArray(new byte[MAJOR_SYNC_SIZE_BASIC]);
+    packetBuffer = new ParsableByteArray(new byte[MAX_TRUEHD_FRAME_SIZE], 0);
     trueHdSampleRechunker = new TrueHdSampleRechunker();
+    state = STATE_FINDING_SYNC;
+    pesTimeUs = C.TIME_UNSET;
+    currentTimeUs = C.TIME_UNSET;
   }
 
   @Override
   public void seek() {
     majorSyncInfo = null;
-    state = STATE_FINDING_MAJOR_SYNC;
+    state = STATE_FINDING_SYNC;
     bytesRead = 0;
-    headerBytes.reset(headerBytes.getData(), 0);
-    scratchBytes.reset(scratchBytes.getData(), 0);
+    targetFrameSize = 0;
+    bytesToSkip = 0;
+    hasMajorSync = false;
+    substreams = 0;
+    pesTimeUs = C.TIME_UNSET;
+    currentTimeUs = C.TIME_UNSET;
+    nextFrameIsKeyFrame = false;
+    packetBuffer.reset(packetBuffer.getData(), 0);
     trueHdSampleRechunker.reset();
-    timeUsAtFrameStarted = C.TIME_UNSET;
-    timeUsFromPes = C.TIME_UNSET;
-    ac3Reader.seek();
   }
 
   @Override
@@ -269,315 +295,269 @@ public final class MlpReader implements ElementaryStreamReader {
     idGenerator.generateNewId();
     formatId = idGenerator.getFormatId();
     output = extractorOutput.track(idGenerator.getTrackId(), C.TRACK_TYPE_AUDIO);
-    ac3Reader.createTracks(extractorOutput, idGenerator);
   }
 
   public void setTrackOutput(TrackOutput trackOutput) {
     this.output = trackOutput;
-    ac3Reader.setTrackOutput(trackOutput);
   }
 
   @Override
   public void packetStarted(long pesTimeUs, @TsPayloadReader.Flags int flags) {
-    timeUsFromPes = pesTimeUs;
-    ac3Reader.packetStarted(pesTimeUs, flags);
+    if (pesTimeUs != C.TIME_UNSET) {
+      this.pesTimeUs = pesTimeUs;
+    }
   }
 
   @Override
   public void consume(ParsableByteArray pesBuffer) {
-    //consumeNo++;
     Assertions.checkStateNotNull(output); // Asserts that createTracks has been called.
+
     while (pesBuffer.bytesLeft() > 0) {
-      if (ac3Reader.state == Ac3Reader.STATE_READING_HEADER
-          || ac3Reader.state == Ac3Reader.STATE_READING_SAMPLE) {
-        ac3Reader.consume(pesBuffer);
-        continue;
-      }
       switch (state) {
-        case STATE_FINDING_MAJOR_SYNC:
-          if (skipToNextMajorSync(pesBuffer)) {
-            state = STATE_READING_HEADER;
-            firstSyncedFrame = true;
+        case STATE_SKIPPING_AC3_FRAME:
+          // Discard the remainder of the interleaved Blu-ray AC-3 core frame without emitting it.
+          int skip = min(pesBuffer.bytesLeft(), bytesToSkip);
+          pesBuffer.skipBytes(skip);
+          bytesToSkip -= skip;
+          if (bytesToSkip == 0) {
+            state = STATE_FINDING_SYNC;
           }
           break;
-        case STATE_READING_HEADER:
-          int headerSize = readMajorSync(pesBuffer);
-          if (headerSize > 0) {
-            headerBytes.setPosition(0);
-            assert headerBytes.bytesLeft() >= bytesRead;
-            output.sampleData(headerBytes, headerSize);
-            headerBytes.reset(headerBytes.getData(), 0);
-            scratchBytes.reset(scratchBytes.getData(), 0);
-            state = STATE_READING_SAMPLE;
-            trueHdSampleRechunker.setFoundSyncframe(true);
-          }
-          break;
-        case STATE_FINDING_ANY_SYNC:
-          sampleSize = skipToNextAnySync(pesBuffer);
-          if (sampleSize > 0) {
-            int bytesToRead = min(headerBytes.bytesLeft(), sampleSize);
-            output.sampleData(headerBytes, bytesToRead);
-            bytesRead = bytesToRead;
-            pesBuffer.skipBytes(pesBuffer.bytesLeft());
-            if (headerBytes.bytesLeft() > 0) {
-              scratchBytes.reset(headerBytes.getData(), headerBytes.limit());
-              scratchBytes.setPosition(headerBytes.getPosition());
+
+        case STATE_FINDING_SYNC:
+          if (findNextSync(pesBuffer)) {
+            byte[] buf = packetBuffer.getData();
+            if (isAc3SyncWord(buf, 0, bytesRead)) {
+              // Found AC-3 syncword (0x0B77): read the 7-byte header to calculate frame size.
+              targetFrameSize = AC3_HEADER_SIZE;
+              state = STATE_READING_HEADER;
             } else {
-              scratchBytes.reset(scratchBytes.getData(), 0);
+              // Lower 12 bits of the first 2 bytes encode the access unit size in 16-bit words.
+              int frameBytes = toUInt16((byte) (buf[0] & 0x0F), buf[1]) * 2;
+              if (frameBytes < 8 || frameBytes > MAX_TRUEHD_FRAME_SIZE) {
+                shiftBufferByOne();
+              } else {
+                targetFrameSize = frameBytes;
+                state = STATE_READING_TRUEHD_FRAME;
+              }
             }
-            state = STATE_READING_SAMPLE;
           }
           break;
-        case STATE_READING_SAMPLE:
-          if (timeUsAtFrameStarted == C.TIME_UNSET) {
-            timeUsAtFrameStarted = timeUsFromPes;
-          }
-          if (scratchBytes.bytesLeft() > 0) {
-            int bytesToRead = min(scratchBytes.bytesLeft(), sampleSize - bytesRead);
-            assert bytesToRead >= 0;
-            output.sampleData(scratchBytes, bytesToRead);
-            bytesRead += bytesToRead;
-          }
-          int bytesToRead = min(pesBuffer.bytesLeft(), sampleSize - bytesRead);
-          assert bytesToRead >= 0;
-          output.sampleData(pesBuffer, bytesToRead);
-          bytesRead += bytesToRead;
-          if (bytesRead == sampleSize) {
-            // packetStarted method must be called before reading samples.
-            checkState(timeUsAtFrameStarted != C.TIME_UNSET);
-            int flag = firstSyncedFrame ? C.BUFFER_FLAG_KEY_FRAME : 0;
-            firstSyncedFrame = false;
-            trueHdSampleRechunker.sampleMetadata(
-                output, timeUsAtFrameStarted, flag, sampleSize, 0, null);
-            timeUsAtFrameStarted = C.TIME_UNSET;
-            state = STATE_FINDING_ANY_SYNC;
+
+        case STATE_READING_HEADER:
+          if (readBytesIntoPacketBuffer(pesBuffer, targetFrameSize)) {
+            int ac3FrameSize = Ac3Util.parseAc3SyncframeSize(packetBuffer.getData());
+            if (ac3FrameSize <= AC3_HEADER_SIZE) {
+              // False 0x0B77 syncword; slide by one byte and resume searching.
+              shiftBufferByOne();
+              state = STATE_FINDING_SYNC;
+            } else {
+              // Skip the remaining bytes of this AC-3 core frame.
+              bytesToSkip = ac3FrameSize - AC3_HEADER_SIZE;
+              bytesRead = 0;
+              state = STATE_SKIPPING_AC3_FRAME;
+            }
           }
           break;
+
+        case STATE_READING_TRUEHD_FRAME:
+          if (readBytesIntoPacketBuffer(pesBuffer, targetFrameSize)) {
+            processCompleteMlpFrame(packetBuffer.getData(), targetFrameSize);
+            bytesRead = 0;
+            state = STATE_FINDING_SYNC;
+          }
+          break;
+
         default:
-          break;
+          throw new IllegalStateException();
       }
     }
   }
 
   @Override
   public void packetFinished(boolean isEndOfInput) {
-    // Do nothing.
-  }
-
-  private void combineByteArrays(
-      @NonNull ParsableByteArray source1,
-      @NonNull ParsableByteArray source2,
-      @Nullable ParsableByteArray target,
-      int maxLength) {
-    if (target == null) {
-      target = new ParsableByteArray();
-    } else {
-      target.reset(target.getData(), 0);
+    if (isEndOfInput && output != null) {
+      // Flush any remaining rechunked MLP/TrueHD access units at the end of the stream.
+      trueHdSampleRechunker.outputPendingSampleMetadata(output, null);
     }
-    if (maxLength == 0) {
-      return;
-    }
-    int source1BytesLeft = source1.bytesLeft();
-    if (source1BytesLeft == 0) {
-      int position = source2.getPosition();
-      int limit = source2.limit();
-      if (maxLength > 0) {
-        limit = Math.min(limit, position + maxLength);
-      }
-      target.reset(source2.getData(), limit);
-      target.setPosition(position);
-      return;
-    }
-    if (maxLength > 0 && source1BytesLeft >= maxLength) {
-      int position = source1.getPosition();
-      int limit = Math.min(source1.limit(), position + maxLength);
-      target.reset(source1.getData(), limit);
-      target.setPosition(position);
-      return;
-    }
-    int source2BytesLeft = source2.bytesLeft();
-    int length = source1BytesLeft + source2BytesLeft;
-    if (maxLength > 0) {
-      length = Math.min(length, maxLength);
-    }
-    int length1 = Math.min(length, source1BytesLeft);
-    int length2 = length - length1;
-    target.ensureCapacity(length);
-    byte[] targetBuffer = target.getData();
-    System.arraycopy(source1.getData(), source1.getPosition(), targetBuffer, 0, length1);
-    System.arraycopy(source2.getData(), source2.getPosition(), targetBuffer, length1, length2);
-    target.setLimit(length);
   }
 
   /**
-   * Continues a read from the provided {@code source} into a given {@code target}. It's assumed
-   * that the data should be written into {@code target} starting from an offset of zero.
-   *
-   * @param source       The source from which to read.
-   * @param target       The target into which data is to be read.
-   * @param targetLength The target length of the read.
-   * @return Whether the target length was reached.
+   * Advances through {@code data} until {@code packetBuffer} starts with either an AC-3 syncword
+   * ({@code 0x0B77}) or a plausible 12-bit MLP/TrueHD access unit length.
    */
-  private boolean continueRead(
-      ParsableByteArray source, ParsableByteArray target, int targetLength) {
-
-    int bytesToRead = min(source.bytesLeft(), targetLength - bytesRead);
-    if (bytesToRead <= 0) {
-      return true;
-    }
-    target.ensureCapacity(targetLength);
-    source.readBytes(target.getData(), bytesRead, bytesToRead);
-    bytesRead += bytesToRead;
-    headerBytes.setLimit(bytesRead);
-    return bytesRead == targetLength;
-  }
-
-  // return bytes not enough: < 0, failed: 0, succeeded: > 0
-  private int detectTrueHDSyncWord(@NonNull byte[] buffer, int offset, int bufferLimit) {
-    assert offset <= bufferLimit && bufferLimit <= buffer.length;
-    if (bufferLimit - offset >= MLP_SYNC_SIZE + SYNC_DWORD_TRUEHD_LEN) {
-      // long variable store 8 bytes
-      long prefixedSyncBytes = toUInt64BE(buffer, offset);
-      return isTrueHDSyncDWord((int) prefixedSyncBytes) ? 1 : 0;
-    }
-    return -1;
-  }
-
-  /**
-   * Locates the next Major SYNC value in the buffer, advancing the position to the SYNC word.
-   * If SYNC was not located, the position is advanced to the limit.
-   * scratchBytes hold the bytes to be used in next searching.
-   *
-   * @param pesBuffer The buffer whose position should be advanced.
-   * @return Whether a syncword position was found.
-   */
-  private boolean skipToNextMajorSync(ParsableByteArray pesBuffer) {
-    final int lengthRequired = MLP_SYNC_SIZE + SYNC_DWORD_TRUEHD_LEN;
-    while (pesBuffer.bytesLeft() > 0) {
-      if (scratchBytes.bytesLeft() + pesBuffer.bytesLeft() >= lengthRequired) {
-        byte[] bytes;
-        int start, limit;
-        if (scratchBytes.bytesLeft() > 0) {
-          bytes = new byte[lengthRequired];
-          int length1 = scratchBytes.bytesLeft();
-          System.arraycopy(scratchBytes.getData(), scratchBytes.getPosition(), bytes, 0, length1);
-          int length2 = lengthRequired - length1;
-          System.arraycopy(pesBuffer.getData(), pesBuffer.getPosition(), bytes, length1, length2);
-          start = 0;
-          limit = bytes.length;
-        } else {
-          bytes = pesBuffer.getData();
-          start = pesBuffer.getPosition();
-          limit = pesBuffer.limit();
+  private boolean findNextSync(ParsableByteArray data) {
+    byte[] buf = packetBuffer.getData();
+    while (data.bytesLeft() > 0 || bytesRead >= 2) {
+      if (bytesRead < 2) {
+        buf[bytesRead++] = (byte) data.readUnsignedByte();
+        if (bytesRead < 2) {
+          continue;
         }
-        if (detectTrueHDSyncWord(bytes, start, limit) > 0) {
-          headerBytes.ensureCapacity(MAJOR_SYNC_SIZE_BASIC);
-          headerBytes.reset(headerBytes.getData(), 0);
-          byte[] dest = headerBytes.getData();
-          System.arraycopy(bytes, start, dest, 0, lengthRequired);
-          headerBytes.setLimit(lengthRequired);
-          bytesRead = lengthRequired;
-          int bytesToSkip = Math.min(scratchBytes.bytesLeft(), lengthRequired);
-          scratchBytes.skipBytes(bytesToSkip);
-          bytesToSkip = lengthRequired - bytesToSkip;
-          pesBuffer.skipBytes(bytesToSkip);
-          return true;
-        } else {
-          if (scratchBytes.bytesLeft() > 0) {
-            scratchBytes.skipBytes(1);
-          } else {
-            pesBuffer.skipBytes(1);
-          }
-        }
-      } else {
-        if (scratchBytes.bytesLeft() == 0) {
-          scratchBytes.reset(scratchBytes.getData(), 0);
-        }
-        int bytesToCopy = pesBuffer.bytesLeft();
-        scratchBytes.ensureCapacity(scratchBytes.limit() + bytesToCopy);
-        System.arraycopy(
-            pesBuffer.getData(), pesBuffer.getPosition(),
-            scratchBytes.getData(), scratchBytes.limit(), bytesToCopy);
-        scratchBytes.setLimit(scratchBytes.limit() + bytesToCopy);
-        pesBuffer.skipBytes(bytesToCopy);
       }
+      // Check for AC-3 syncword (0x0B77).
+      if (isAc3SyncWord(buf, 0, bytesRead)) {
+        return true;
+      }
+      // Check plausible MLP/TrueHD access unit size (>= 8 bytes).
+      int frameBytes = toUInt16((byte) (buf[0] & 0x0F), buf[1]) * 2;
+      if (frameBytes >= 8 && frameBytes <= MAX_TRUEHD_FRAME_SIZE) {
+        return true;
+      }
+      shiftBufferByOne();
     }
     return false;
   }
 
-  // returns sample size
-  private int skipToNextAnySync(ParsableByteArray pesBuffer) {
-    while (pesBuffer.bytesLeft() > 0) {
-      ParsableByteArray array = headerBytes;
-      // headerBytes holds all bytes available now
-      combineByteArrays(scratchBytes, pesBuffer, array, -1);
-      int resultMajor = detectTrueHDSyncWord(array.getData(), array.getPosition(), array.limit());
-      int resultMinor = 0;
-      if (resultMajor > 0) {
-        pesBuffer.skipBytes(pesBuffer.bytesLeft());
-        byte[] buffer = array.getData();
-        int position = array.getPosition();
-        return toUInt16((byte) (buffer[position] & 0xf), buffer[position + 1]) * 2;
-      } else if (resultMajor == 0) {
-        byte[] buffer = array.getData();
-        int position = array.getPosition();
-        resultMinor = detectMinorSync(buffer, position, array.limit(), true);
-        if (resultMinor > 0) {
-          scratchBytes.skipBytes(scratchBytes.bytesLeft());
-          pesBuffer.skipBytes(pesBuffer.bytesLeft());
-          return toUInt16((byte) (buffer[position] & 0xf), buffer[position + 1]) * 2;
-        } else if (resultMinor == 0) {
-          if (ac3Reader.state == Ac3Reader.STATE_FINDING_SYNC &&
-              (isAc3SyncWord(buffer, position, array.limit())
-                  || (ac3Reader.lastByteWas0B && buffer[position] == 0x77))) {
-            ac3Reader.consume(pesBuffer);
-          } else {
-            if (scratchBytes.bytesLeft() > 0) {
-              scratchBytes.skipBytes(1);
-            } else {
-              pesBuffer.skipBytes(1);
-            }
-          }
-        }
+  /** Discards the oldest byte in {@code packetBuffer} to re-evaluate sync at the next offset. */
+  private void shiftBufferByOne() {
+    byte[] buf = packetBuffer.getData();
+    if (bytesRead > 1) {
+      System.arraycopy(buf, 1, buf, 0, bytesRead - 1);
+      bytesRead--;
+    } else {
+      bytesRead = 0;
+    }
+  }
+
+  /**
+   * Copies bytes from {@code source} into {@code packetBuffer} until {@code targetLength} bytes
+   * have been accumulated.
+   *
+   * @return {@code true} once {@code targetLength} bytes are ready in {@code packetBuffer}.
+   */
+  private boolean readBytesIntoPacketBuffer(ParsableByteArray source, int targetLength) {
+    int toCopy = min(source.bytesLeft(), targetLength - bytesRead);
+    if (toCopy > 0) {
+      source.readBytes(packetBuffer.getData(), bytesRead, toCopy);
+      bytesRead += toCopy;
+    }
+    return bytesRead == targetLength;
+  }
+
+  /**
+   * Validates a complete MLP or TrueHD access unit (major or minor sync), updates stream format and
+   * timestamps, and writes the unit through {@link TrueHdSampleRechunker}.
+   */
+  private void processCompleteMlpFrame(byte[] frameData, int frameSize) {
+    // Major sync frames carry the 32-bit sync signature 0xF8726FBA (TrueHD) or 0xF8726FBB (MLP)
+    // immediately after the 4-byte access unit prefix.
+    boolean isMajorSync = detectMlpMajorSyncWord(frameData, 0, frameSize) > 0;
+
+    if (isMajorSync) {
+      MajorSyncInfo parsedInfo = parseMlpMajorSyncInfo(frameData, frameSize);
+      if (parsedInfo == null) {
+        // Corrupted major sync header; drop and wait for the next valid major sync.
+        return;
       }
-      if (resultMajor < 0 || resultMinor < 0) {
-        scratchBytes.reset(array.getData(), array.limit());
-        scratchBytes.setPosition(array.getPosition());
-        pesBuffer.skipBytes(pesBuffer.bytesLeft());
+      majorSyncInfo = parsedInfo;
+      applyMajorSyncInfo(parsedInfo);
+
+      // Flush any pending prior chunk so every valid major sync starts a clean keyframe chunk
+      // aligned with its exact PES presentation timestamp.
+      trueHdSampleRechunker.outputPendingSampleMetadata(output, null);
+      hasMajorSync = true;
+      nextFrameIsKeyFrame = true;
+      trueHdSampleRechunker.setFoundSyncframe(true);
+      // Anchor running timestamp to the PES PTS at major sync boundaries.
+      if (pesTimeUs != C.TIME_UNSET) {
+        currentTimeUs = pesTimeUs;
+        pesTimeUs = C.TIME_UNSET;
       }
+    } else {
+      // Minor sync frames have no explicit magic syncword; verify their 4-bit header parity
+      // nibble and drop any frames arriving before the first major sync.
+      if (!hasMajorSync || !validateMinorSyncParity(frameData, frameSize, substreams)) {
+        return;
+      }
+    }
+
+    if (currentTimeUs == C.TIME_UNSET) {
+      if (pesTimeUs != C.TIME_UNSET) {
+        currentTimeUs = pesTimeUs;
+        pesTimeUs = C.TIME_UNSET;
+      } else {
+        // Cannot emit samples until an initial PES timestamp has been observed.
+        return;
+      }
+    }
+
+    packetBuffer.setPosition(0);
+    packetBuffer.setLimit(frameSize);
+    output.sampleData(packetBuffer, frameSize);
+
+    int bufferFlags = nextFrameIsKeyFrame ? C.BUFFER_FLAG_KEY_FRAME : 0;
+    nextFrameIsKeyFrame = false;
+
+    trueHdSampleRechunker.sampleMetadata(
+        output, currentTimeUs, bufferFlags, frameSize, /* offset= */ 0, /* cryptoData= */ null);
+
+    // Advance timestamp by exact access unit duration (e.g., 40 samples @ 48 kHz = 833.33 us).
+    if (sampleRate > 0 && accessUnitSampleCount > 0) {
+      currentTimeUs += (accessUnitSampleCount * C.MICROS_PER_SECOND) / sampleRate;
+    }
+  }
+
+  private void applyMajorSyncInfo(MajorSyncInfo info) {
+    this.sampleRate = info.sampleRate;
+    this.accessUnitSampleCount = info.sampleCount;
+    this.substreams = info.substreams;
+
+    if (format == null
+        || info.channelCount != format.channelCount
+        || info.sampleRate != format.sampleRate
+        || !Util.areEqual(info.mimeType, format.sampleMimeType)) {
+      String label = info.sixteenChannels && info.substreams >= 4 ? "Dolby Atmos" : null;
+      Format.Builder formatBuilder =
+          new Format.Builder()
+              .setId(formatId)
+              .setSampleMimeType(info.mimeType)
+              .setChannelCount(info.channelCount)
+              .setSampleRate(info.sampleRate)
+              .setLanguage(language)
+              .setLabel(label)
+              .setPeakBitrate(info.peakBitrate);
+      if (MimeTypes.AUDIO_TRUEHD.equals(info.mimeType)) {
+        formatBuilder.setAverageBitrate(info.peakBitrate);
+      }
+      format = formatBuilder.build();
+      output.format(format);
+    }
+  }
+
+  // Return bytes not enough: < 0, failed: 0, succeeded: > 0.
+  private static int detectMlpMajorSyncWord(
+      @NonNull byte[] buffer, int offset, int bufferLimit) {
+    if (bufferLimit - offset >= MLP_SYNC_SIZE + SYNC_DWORD_TRUEHD_LEN) {
+      long prefixedSyncBytes = toUInt64BE(buffer, offset);
+      return isMlpOrTrueHDSyncDWord((int) prefixedSyncBytes) ? 1 : 0;
     }
     return -1;
   }
 
-  // return bytes not enough: < 0, failed: 0, succeeded: > 0
-  private int detectMinorSync(byte[] buf, int offset, int limit, boolean failOnAc3) {
-    int p = offset;
-    if (p + 1 >= limit) {
-      return -1;
-    }
-    if (failOnAc3 && buf[p] == 0x0B && buf[p + 1] == 0x77) {
-      return 0;
-    }
+  /**
+   * Verifies the XOR parity nibble across the access unit header and substream segment headers to
+   * reject false sync matches on minor sync frames.
+   */
+  private static boolean validateMinorSyncParity(byte[] buf, int limit, int substreams) {
+    int p = 0;
     byte parityBits = 0;
     for (int i = -1; i < substreams; i++) {
-      if (p + 2 < limit) {
-        parityBits ^= buf[p++];
-        parityBits ^= buf[p++];
-
-        if ((i < 0 || (buf[p - 2] & 0x80) != 0)) {
-          if (p + 2 < limit) {
-            parityBits ^= buf[p++];
-            parityBits ^= buf[p++];
-          } else {
-            return -1;
-          }
+      if (p + 2 > limit) {
+        return false;
+      }
+      parityBits ^= buf[p++];
+      parityBits ^= buf[p++];
+      if (i < 0 || (buf[p - 2] & 0x80) != 0) {
+        if (p + 2 > limit) {
+          return false;
         }
-      } else {
-        return -1;
+        parityBits ^= buf[p++];
+        parityBits ^= buf[p++];
       }
     }
-    parityBits = (byte) (parityBits & 0xff);
-    return (((parityBits >> 4) ^ parityBits) & 0xF) == 0xF ? 1 : 0;
+    int v = parityBits & 0xFF;
+    return (((v >> 4) ^ v) & 0x0F) == 0x0F;
   }
 
   private static final int CRC_TABLE_SIZE = 257;
@@ -588,7 +568,7 @@ public final class MlpReader implements ElementaryStreamReader {
   }
 
   public static int swap32(int x) {
-    return (swap16(x) << 16) | (swap16(x >> 16));
+    return (swap16(x) << 16) | (swap16(x >>> 16));
   }
 
   @Nullable public static int[] crcInit(int le, int bits, int poly, int size) {
@@ -624,7 +604,7 @@ public final class MlpReader implements ElementaryStreamReader {
     }
     int end = start + length;
     while (start < end) {
-      crc = m[(crc ^ bytes[start++]) & 0xff] ^ (crc >> 8);
+      crc = m[(crc ^ bytes[start++]) & 0xff] ^ (crc >>> 8);
     }
     return crc;
   }
@@ -635,64 +615,21 @@ public final class MlpReader implements ElementaryStreamReader {
     return crc;
   }
 
-  private int getMajorSyncInfoSize(ParsableByteArray pesBuffer) {
-    if (!continueRead(pesBuffer, headerBytes, MAJOR_SYNC_SIZE_BASIC)) {
-      return -1;
-    }
-
-    boolean hasExtension;
+  private static int getMajorSyncInfoSize(byte[] dataBuffer, int frameSize) {
     int infoPosition = MLP_SYNC_SIZE;
     int size = MAJOR_SYNC_INFO_SIZE_BASIC;
-    byte[] dataBuffer = headerBytes.getData();
-    // bytes before channel_meaning is 18, bytes of channel meaning is 8
+    if (frameSize < infoPosition + size) {
+      return -1;
+    }
+    // Bytes before channel_meaning is 18, bytes of channel_meaning is 8.
     final int indexOfExtraChannelMeaningPresent = 25;
-    hasExtension = (dataBuffer[infoPosition + indexOfExtraChannelMeaningPresent] & 1) > 0;
+    boolean hasExtension = (dataBuffer[infoPosition + indexOfExtraChannelMeaningPresent] & 1) > 0;
     if (hasExtension) {
-      // extra_channel_meaning_length is follows indexOfExtraChannelMeaningPresent, 4 bits
-      int extensions = (dataBuffer[infoPosition + indexOfExtraChannelMeaningPresent + 1]) >> 4;
+      // extra_channel_meaning_length follows indexOfExtraChannelMeaningPresent (upper 4 bits).
+      int extensions = (dataBuffer[infoPosition + indexOfExtraChannelMeaningPresent + 1] & 0xFF) >> 4;
       size += 2 + extensions * 2;
     }
     return size;
-  }
-
-  /**
-   * Parses the sample header.
-   * Returns header size.
-   */
-  @RequiresNonNull("output")
-  private int readMajorSync(ParsableByteArray pesBuffer) {
-    if (!continueRead(pesBuffer, headerBytes, MAJOR_SYNC_SIZE_BASIC)) {
-      return -1;
-    }
-    headerBytes.setLimit(MAJOR_SYNC_SIZE_BASIC);
-    majorSyncInfo = parseMlpMajorSyncInfo(pesBuffer);
-    if (majorSyncInfo == null) {
-      return -1;
-    }
-    if (format == null
-        || majorSyncInfo.channelCount != format.channelCount
-        || majorSyncInfo.sampleRate != format.sampleRate
-        || !Util.areEqual(majorSyncInfo.mimeType, format.sampleMimeType)) {
-      String label = majorSyncInfo.sixteenChannels && majorSyncInfo.substreams >= 4 ?
-          "Dolby Atmos" : null;
-      Format.Builder formatBuilder =
-          new Format.Builder()
-              .setId(formatId)
-              .setSampleMimeType(majorSyncInfo.mimeType)
-              .setChannelCount(majorSyncInfo.channelCount)
-              .setSampleRate(majorSyncInfo.sampleRate)
-              .setLanguage(language)
-              .setLabel(label)
-              .setPeakBitrate(majorSyncInfo.peakBitrate);
-      if (MimeTypes.AUDIO_TRUEHD.equals(majorSyncInfo.mimeType)) {
-        formatBuilder.setAverageBitrate(majorSyncInfo.peakBitrate);
-      }
-      format = formatBuilder.build();
-      output.format(format);
-    }
-    sampleSize = majorSyncInfo.frameSize;
-    substreams = majorSyncInfo.substreams;
-    return headerBytes.limit();
   }
 
   /*
@@ -716,6 +653,8 @@ Value Sampling Rate
       // LR C LFE LRs LRvh LRc LRrs Cs Ts LRsd LRw Cvh LFE2
       2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1
   };
+  // Channel count for each of the 11 DVD-Audio MLP channel assignment indices (0..10).
+  private static final int[] MLP_CHANNEL_COUNT = {1, 2, 3, 4, 3, 4, 5, 3, 4, 5, 4};
 
   public static final int
       AV_CHAN_FRONT_LEFT = 0,
@@ -854,85 +793,140 @@ Value Sampling Rate
     return dWord == SYNC_DWORD_TRUEHD;
   }
 
-  // for TrueHD only
+  public static boolean isMlpOrTrueHDSyncDWord(int dWord) {
+    return dWord == SYNC_DWORD_TRUEHD || dWord == SYNC_DWORD_MLP;
+  }
+
+  /**
+   * Parses major sync header metadata for both Dolby TrueHD ({@code 0xBA}) and DVD-Audio MLP
+   * ({@code 0xBB}) streams.
+   */
   @Nullable
-  private MajorSyncInfo parseMlpMajorSyncInfo(ParsableByteArray pesBuffer) {
-    // this headerSize not includes substream_directory, nor MLP_SYNC_SIZE, only major info size
-    int majorSyncInfoSize = getMajorSyncInfoSize(pesBuffer);
+  private MajorSyncInfo parseMlpMajorSyncInfo(byte[] buffer, int frameSize) {
+    // majorSyncInfoSize excludes substream_directory and MLP_SYNC_SIZE.
+    int majorSyncInfoSize = getMajorSyncInfoSize(buffer, frameSize);
     if (majorSyncInfoSize < 0) {
       return null;
     }
     int headerSize = majorSyncInfoSize + MLP_SYNC_SIZE;
-    if (!continueRead(pesBuffer, headerBytes, headerSize)) {
+    if (frameSize < headerSize) {
       return null;
     }
 
-    byte[] buffer = headerBytes.getData();
     int checksumCalculated = checkSum16(buffer, MLP_SYNC_SIZE, majorSyncInfoSize - 2);
     int checksum = toUInt16LE(buffer, headerSize - 2);
     if (checksumCalculated != checksum) {
       return null;
     }
-    ParsableBitArray bitArray = new ParsableBitArray(headerBytes.getData());
+
+    headerScratchBits.reset(buffer, headerSize);
     // mlp_sync
-    bitArray.skipBits(32);
-    if (bitArray.readBits(24) != SYNC_MAJOR) {
+    headerScratchBits.skipBits(32);
+    if (headerScratchBits.readBits(24) != SYNC_MAJOR) {
       return null;
     }
 
-    // 0xba (TRUEHD) or 0xbb (MLP)
-    int streamType = bitArray.readBits(8);
-    if (streamType != MajorSyncInfo.STREAM_TYPE_TRUEHD) {
+    // 0xBA (TRUEHD) or 0xBB (MLP for DVD-Audio)
+    int streamType = headerScratchBits.readBits(8);
+    if (streamType != MajorSyncInfo.STREAM_TYPE_TRUEHD
+        && streamType != MajorSyncInfo.STREAM_TYPE_MLP) {
       return null;
     }
 
-    // format_info(32-bit)
-    int samplingRateValue = bitArray.readBits(4);
-    int sampleRate = getMlpSampleRate(samplingRateValue);
-    // 6ch_multichannel_type(1-bit)
-    // 8ch_multichannel_type(1)
-    // reserved(2)
-    // 2ch_presentation_channel_modifier (2)
-    // 6ch_presentation_channel_modifier (2)
-    bitArray.skipBits(1 + 1 + 2 + 2 + 2);
-    // 6ch_presentation_channel_assignment(5)
-    int channelArrangement = bitArray.readBits(5);
-    int channelsThdStream1 = getTruehdChannelNum(channelArrangement);
-    // 8ch_presentation_channel_modifier(2)
-    bitArray.skipBits(2);
-    // 8ch_presentation_channel_assignment(13)
-    channelArrangement = bitArray.readBits(13);
-    int channelsThdStream2 = getTruehdChannelNum(channelArrangement);
-    int accessUnitSize = 40 << (samplingRateValue & 7);
-    // signature(16)(MAJOR_SYNC_INFO_SIGNATURE = 0xB752), flags(16), reserved(16)
-    bitArray.skipBits(16 + 16 + 16);
-    // variable_rate(1)
-    bitArray.skipBit();
-    // peak_data_rate(15)
-    int peakBitrate = (bitArray.readBits(15) * sampleRate + 8) >> 4;
-    // substreams(4)
-    int substreamsNum = bitArray.readBits(4);
-    // reserved(2)
-    bitArray.skipBits(2);
-    // extended_substream_info(2)
-    bitArray.skipBits(2);
-    // substream_info(8)
-    int substreamInfo = bitArray.readBits(8);
-    boolean sixteenChannels = (substreamInfo & 0x80) != 0;
-    // (headerSize - 18) bytes ignored
+    String mimeType;
+    int sampleRate;
+    int channelCount;
+    int accessUnitSize;
+    boolean sixteenChannels = false;
 
-    // 24-bit frame size combined by 4-bit the lower nibble of 1st byte and 8-bit of 2nd byte
-    int frameSize = toUInt16((byte) (buffer[0] & 0xf), buffer[1]) * 2;
-    return new MajorSyncInfo(
-        MimeTypes.AUDIO_TRUEHD,
-        sixteenChannels,
-        streamType,
-        sixteenChannels ? 8 : channelsThdStream2 > 0 ? channelsThdStream2 : channelsThdStream1,
-        sampleRate,
-        frameSize,
-        accessUnitSize,
-        peakBitrate,
-        substreamsNum);
+    if (streamType == MajorSyncInfo.STREAM_TYPE_TRUEHD) {
+      mimeType = MimeTypes.AUDIO_TRUEHD;
+      // format_info(32-bit) for TrueHD
+      int samplingRateValue = headerScratchBits.readBits(4);
+      sampleRate = getMlpSampleRate(samplingRateValue);
+      if (sampleRate == 0) {
+        return null;
+      }
+      // 6ch_multichannel_type(1), 8ch_multichannel_type(1), reserved(2),
+      // 2ch_presentation_channel_modifier(2), 6ch_presentation_channel_modifier(2)
+      headerScratchBits.skipBits(1 + 1 + 2 + 2 + 2);
+      // 6ch_presentation_channel_assignment(5)
+      int channelsThdStream1 = getTruehdChannelNum(headerScratchBits.readBits(5));
+      // 8ch_presentation_channel_modifier(2)
+      headerScratchBits.skipBits(2);
+      // 8ch_presentation_channel_assignment(13)
+      int channelsThdStream2 = getTruehdChannelNum(headerScratchBits.readBits(13));
+      accessUnitSize = 40 << (samplingRateValue & 7);
+      // signature(16) (0xB752), flags(16), reserved(16)
+      headerScratchBits.skipBits(16 + 16 + 16);
+      // variable_rate(1)
+      headerScratchBits.skipBit();
+      // peak_data_rate(15)
+      int peakBitrate = (headerScratchBits.readBits(15) * sampleRate + 8) >> 4;
+      // substreams(4)
+      int substreamsNum = headerScratchBits.readBits(4);
+      // reserved(2), extended_substream_info(2)
+      headerScratchBits.skipBits(2 + 2);
+      // substream_info(8)
+      int substreamInfo = headerScratchBits.readBits(8);
+      sixteenChannels = (substreamInfo & 0x80) != 0;
+      channelCount =
+          sixteenChannels
+              ? 8
+              : (channelsThdStream2 > 0 ? channelsThdStream2 : channelsThdStream1);
+
+      int parsedFrameSize = toUInt16((byte) (buffer[0] & 0xf), buffer[1]) * 2;
+      return new MajorSyncInfo(
+          mimeType,
+          sixteenChannels,
+          streamType,
+          channelCount,
+          sampleRate,
+          parsedFrameSize,
+          accessUnitSize,
+          peakBitrate,
+          substreamsNum);
+    } else {
+      // STREAM_TYPE_MLP (0xBB - DVD-Audio)
+      mimeType = MimeTypes.AUDIO_MLP;
+      // quantization_word_length_1(4), quantization_word_length_2(4)
+      headerScratchBits.skipBits(4 + 4);
+      // sampling_frequency_1(4)
+      int samplingRateValue = headerScratchBits.readBits(4);
+      sampleRate = getMlpSampleRate(samplingRateValue);
+      if (sampleRate == 0) {
+        return null;
+      }
+      // sampling_frequency_2(4), reserved(4), multi_channel_type(4)
+      headerScratchBits.skipBits(4 + 4 + 4);
+      // channel_assignment(8)
+      int channelAssignment = headerScratchBits.readBits(8);
+      if (channelAssignment >= MLP_CHANNEL_COUNT.length) {
+        return null;
+      }
+      channelCount = MLP_CHANNEL_COUNT[channelAssignment];
+      accessUnitSize = 40 << (samplingRateValue & 7);
+      // signature(16) (0xB752), flags(16), reserved(16)
+      headerScratchBits.skipBits(16 + 16 + 16);
+      // variable_rate(1)
+      headerScratchBits.skipBit();
+      // peak_data_rate(15)
+      int peakBitrate = (headerScratchBits.readBits(15) * sampleRate + 8) >> 4;
+      // substreams(4)
+      int substreamsNum = headerScratchBits.readBits(4);
+
+      int parsedFrameSize = toUInt16((byte) (buffer[0] & 0xf), buffer[1]) * 2;
+      return new MajorSyncInfo(
+          mimeType,
+          /* sixteenChannels= */ false,
+          streamType,
+          channelCount,
+          sampleRate,
+          parsedFrameSize,
+          accessUnitSize,
+          peakBitrate,
+          substreamsNum);
+    }
   }
 
   public static int toUInt16(byte byteHigh, byte byteLow) {

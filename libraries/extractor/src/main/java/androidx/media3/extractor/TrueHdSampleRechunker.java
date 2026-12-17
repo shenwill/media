@@ -44,11 +44,14 @@ public final class TrueHdSampleRechunker {
   public void reset() {
     foundSyncframe = false;
     chunkSampleCount = 0;
+    chunkSize = 0;
+    chunkOffset = 0;
   }
 
   public void setFoundSyncframe(boolean value) {
     foundSyncframe = value;
   }
+
   public void startSample(ExtractorInput input) throws IOException {
     if (foundSyncframe) {
       return;
@@ -92,6 +95,8 @@ public final class TrueHdSampleRechunker {
     if (chunkSampleCount > 0) {
       trackOutput.sampleMetadata(chunkTimeUs, chunkFlags, chunkSize, chunkOffset, cryptoData);
       chunkSampleCount = 0;
+      chunkSize = 0;
+      chunkOffset = 0;
     }
   }
 }
