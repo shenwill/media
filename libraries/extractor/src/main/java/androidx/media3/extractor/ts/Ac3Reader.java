@@ -233,12 +233,19 @@ public final class Ac3Reader
         || frameInfo.channelCount != format.channelCount
         || frameInfo.sampleRate != format.sampleRate
         || !Util.areEqual(frameInfo.mimeType, format.sampleMimeType)) {
+      String label = null, language = this.language;
+      if (language != null) {
+        String[] parts = language.split("\n");
+        language = parts[0];
+        label = parts.length > 1 ? parts[1] : null;
+      }
       Format.Builder formatBuilder =
           new Format.Builder()
               .setId(formatId)
               .setSampleMimeType(frameInfo.mimeType)
               .setChannelCount(frameInfo.channelCount)
               .setSampleRate(frameInfo.sampleRate)
+              .setLabel(label)
               .setLanguage(language)
               .setPeakBitrate(frameInfo.bitrate);
       // AC3 has constant bitrate, so averageBitrate = peakBitrate
