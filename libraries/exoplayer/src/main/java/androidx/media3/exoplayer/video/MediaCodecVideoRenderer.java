@@ -937,7 +937,7 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
   @CallSuper
   @Override
   public void render(long positionUs, long elapsedRealtimeUs) throws ExoPlaybackException {
-    positionUs = positionUs + videoDelayUs;
+    positionUs = positionUs - videoDelayUs;
     super.render(positionUs, elapsedRealtimeUs);
     if (videoSink != null) {
       try {
@@ -1306,7 +1306,6 @@ public class MediaCodecVideoRenderer extends MediaCodecRenderer
       Format format)
       throws ExoPlaybackException {
     checkNotNull(codec); // Can not render video without codec
-    positionUs = positionUs + videoDelayUs;
 
     long outputStreamOffsetUs = getOutputStreamOffsetUs();
     long presentationTimeUs = bufferPresentationTimeUs - outputStreamOffsetUs;

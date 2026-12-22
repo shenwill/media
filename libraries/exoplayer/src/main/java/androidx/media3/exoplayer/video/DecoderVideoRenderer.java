@@ -190,7 +190,7 @@ public abstract class DecoderVideoRenderer extends BaseRenderer {
 
   @Override
   public void render(long positionUs, long elapsedRealtimeUs) throws ExoPlaybackException {
-    positionUs = positionUs + videoDelayUs;
+    positionUs = positionUs - videoDelayUs;
     if (outputStreamEnded) {
       return;
     }
@@ -270,6 +270,7 @@ public abstract class DecoderVideoRenderer extends BaseRenderer {
       frameMetadataListener = (VideoFrameMetadataListener) message;
     } else if (messageType == MSG_SET_VIDEO_DELAY_US) {
       videoDelayUs = (long) message;
+      Log.i(TAG, "---===videoDelayUs=" + videoDelayUs);
     } else {
       super.handleMessage(messageType, message);
     }
@@ -862,7 +863,6 @@ public abstract class DecoderVideoRenderer extends BaseRenderer {
    */
   private boolean processOutputBuffer(long positionUs, long elapsedRealtimeUs)
       throws ExoPlaybackException, DecoderException {
-    positionUs = positionUs + videoDelayUs;
     if (initialPositionUs == C.TIME_UNSET) {
       initialPositionUs = positionUs;
     }

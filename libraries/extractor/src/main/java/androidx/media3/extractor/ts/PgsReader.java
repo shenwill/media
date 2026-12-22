@@ -4,7 +4,6 @@
 package androidx.media3.extractor.ts;
 
 import static androidx.media3.common.util.Assertions.checkState;
-import static androidx.media3.extractor.ts.TsPayloadReader.FLAG_DATA_ALIGNMENT_INDICATOR;
 
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
@@ -57,21 +56,29 @@ public final class PgsReader implements ElementaryStreamReader {
   private final boolean signatureRequired;
   private int sampleBytesWritten;
   private long sampleTimeUs;
+  private long currentPesTimeUs;
 
   public PgsReader(@Nullable String language, boolean signatureRequired) {
-    stateOfReading = -1;
+    this.language = language;
+    this.signatureRequired = signatureRequired;
+    resetState();
+  }
+
+  private void resetState() {
+    stateOfReading = STATE_EXPECT_NEXT;
     sectionType = SECTION_NULL;
     sectionBytesToRead = -1;
-    this.language = language;
+    firstByteOfSectionSize = 0;
+    packageGoodToGo = false;
+    sigBytesToCheck = 0;
     sampleBytesWritten = 0;
     sampleTimeUs = C.TIME_UNSET;
-    this.signatureRequired = signatureRequired;
+    currentPesTimeUs = C.TIME_UNSET;
   }
 
   @Override
   public void seek() {
-    packageGoodToGo = false;
-    sampleTimeUs = C.TIME_UNSET;
+    resetState();
   }
 
   @Override
@@ -89,11 +96,9 @@ public final class PgsReader implements ElementaryStreamReader {
 
   @Override
   public void packetStarted(long pesTimeUs, @TsPayloadReader.Flags int flags) {
-    if ((flags & FLAG_DATA_ALIGNMENT_INDICATOR) == 0) {
-      return;
-    }
     packageGoodToGo = true;
-    if (sampleTimeUs == C.TIME_UNSET) {
+    currentPesTimeUs = pesTimeUs;
+    if (sampleTimeUs == C.TIME_UNSET && pesTimeUs != C.TIME_UNSET) {
       sampleTimeUs = pesTimeUs;
     }
     sigBytesToCheck = signatureRequired ? SIGNATURE_LENGTH : 0;
@@ -103,13 +108,14 @@ public final class PgsReader implements ElementaryStreamReader {
   public void packetFinished(boolean isEndOfInput) {
     if (packageGoodToGo) {
       // packetStarted method must be called before reading sample.
-      checkState(sampleTimeUs != C.TIME_UNSET);
       // SECTION_TYPE_END has to put together with other sections
       if (stateOfReading == STATE_EXPECT_NEXT && sectionType == SECTION_TYPE_END) {
+        checkState(sampleTimeUs != C.TIME_UNSET);
         output.sampleMetadata(sampleTimeUs, C.BUFFER_FLAG_KEY_FRAME, sampleBytesWritten, 0, null);
         sampleBytesWritten = 0;
         sampleTimeUs = C.TIME_UNSET;
         // android.util.Log.i(getClass().getSimpleName(), "---====sampleTimeUs=" + sampleTimeUs);
+        sectionType = SECTION_NULL;
       }
       packageGoodToGo = false;
     }
@@ -162,6 +168,9 @@ public final class PgsReader implements ElementaryStreamReader {
               || b == SECTION_TYPE_BITMAP_PICTURE
               || b == SECTION_TYPE_END) {
             sectionType = b & 0xff;
+            if (sectionType == SECTION_TYPE_IDENTIFIER && currentPesTimeUs != C.TIME_UNSET) {
+              sampleTimeUs = currentPesTimeUs;
+            }
             stateOfReading = STATE_SECTION_TYPE_READ;
           } else {
             //android.util.Log.i("PgsReader", "---====goThrough section unknown type " + b);
