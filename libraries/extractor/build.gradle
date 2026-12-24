@@ -39,6 +39,12 @@ android {
             path 'src/main/cpp/CMakeLists.txt'
         }
     }
+
+    packaging {
+        jniLibs {
+            excludes += ['lib/x86/libdovi.so']
+        }
+    }
 }
 
 dependencies {
